@@ -1,4 +1,4 @@
-use super::traits::{Tool, ToolResult};
+use super::traits::{Tool, ToolOperation, ToolResult};
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
 use serde_json::json;
@@ -25,6 +25,10 @@ impl Tool for FileReadTool {
 
     fn description(&self) -> &str {
         "Read the contents of a file in the workspace"
+    }
+
+    fn operation(&self) -> ToolOperation {
+        ToolOperation::Read
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

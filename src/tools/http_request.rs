@@ -1,4 +1,4 @@
-use super::traits::{Tool, ToolResult};
+use super::traits::{Tool, ToolOperation, ToolResult};
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
 use serde_json::json;
@@ -157,6 +157,10 @@ impl Tool for HttpRequestTool {
     fn description(&self) -> &str {
         "Make HTTP requests to external APIs. Supports GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS methods. \
         Security constraints: allowlist-only domains, no local/private hosts, configurable timeout and response size limits."
+    }
+
+    fn operation(&self) -> ToolOperation {
+        ToolOperation::Act
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

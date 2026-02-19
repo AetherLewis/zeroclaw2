@@ -83,57 +83,53 @@ impl RuntimeAdapter for DockerRuntime {
             .map_or(0, |mb| mb.saturating_mul(1024 * 1024))
     }
 
-    fn build_shell_command(
-        &self,
-        command: &str,
-        workspace_dir: &Path,
-    ) -> anyhow::Result<tokio::process::Command> {
-        let mut process = tokio::process::Command::new("docker");
-        process
-            .arg("run")
+    fn wrap_command(&self, cmd: &mut Command) -> anyhow::Result<()> {
+        // Apply Docker security flags for hardened execution
+        cmd.arg("run")
             .arg("--rm")
             .arg("--init")
-            .arg("--interactive");
+            .arg("--read-only")  // Enforce read-only root filesystem
+            .arg("--cap-drop=ALL")  // Drop all capabilities
+            .arg("--security-opt=no-new-privileges")  // No privilege escalation
+            .arg("--pids-limit=1024")  // Limit PIDs
+            .arg("--memory=256m")  // Memory limit
+            .arg("--user=1000:1000");  // Non-root UID
 
-        let network = self.config.network.trim();
-        if !network.is_empty() {
-            process.arg("--network").arg(network);
+        // Network isolation unless explicitly allowed
+        if self.config.network.trim().is_empty() {
+            cmd.arg("--network").arg("none");
+        } else {
+            cmd.arg("--network").arg(&self.config.network);
         }
 
+        // Additional memory/cpu limits if configured
         if let Some(memory_limit_mb) = self.config.memory_limit_mb.filter(|mb| *mb > 0) {
-            process.arg("--memory").arg(format!("{memory_limit_mb}m"));
+            cmd.arg("--memory").arg(format!("{memory_limit_mb}m"));
         }
 
         if let Some(cpu_limit) = self.config.cpu_limit.filter(|cpus| *cpus > 0.0) {
-            process.arg("--cpus").arg(cpu_limit.to_string());
+            cmd.arg("--cpus").arg(cpu_limit.to_string());
         }
 
-        if self.config.read_only_rootfs {
-            process.arg("--read-only");
-        }
-
+        // No host mounts allowed for security
         if self.config.mount_workspace {
-            let host_workspace = self.workspace_mount_path(workspace_dir).with_context(|| {
-                format!(
-                    "Failed to validate workspace mount path {}",
-                    workspace_dir.display()
-                )
-            })?;
-
-            process
-                .arg("--volume")
-                .arg(format!("{}:/workspace:rw", host_workspace.display()))
-                .arg("--workdir")
-                .arg("/workspace");
+            return Err(anyhow::anyhow!("Host mounts not allowed in hardened Docker runtime"));
         }
 
-        process
-            .arg(self.config.image.trim())
-            .arg("sh")
-            .arg("-c")
-            .arg(command);
+        // Use hardened base image
+        cmd.arg("alpine:3.20");
 
-        Ok(process)
+        Ok(())
+    }
+
+    fn build_shell_command(
+        &self,
+        _command: &str,
+        _workspace_dir: &Path,
+    ) -> anyhow::Result<tokio::process::Command> {
+        // Structured execution - no string interpolation
+        // This method is deprecated in favor of wrap_command for security
+        Err(anyhow::anyhow!("Use wrap_command for secure structured execution"))
     }
 }
 

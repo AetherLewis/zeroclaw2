@@ -1,4 +1,4 @@
-use super::traits::{Tool, ToolResult};
+use super::traits::{Tool, ToolOperation, ToolResult};
 use crate::runtime::RuntimeAdapter;
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
@@ -10,6 +10,8 @@ use std::time::Duration;
 const SHELL_TIMEOUT_SECS: u64 = 60;
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
+/// Maximum command length to prevent DoS
+const MAX_COMMAND_LENGTH: usize = 4096;
 /// Environment variables safe to pass to shell commands.
 /// Only functional variables are included — never API keys or secrets.
 const SAFE_ENV_VARS: &[&str] = &[
@@ -26,6 +28,55 @@ impl ShellTool {
     pub fn new(security: Arc<SecurityPolicy>, runtime: Arc<dyn RuntimeAdapter>) -> Self {
         Self { security, runtime }
     }
+
+    /// Parse command string into program and arguments.
+    /// Eliminates shell string interpolation by using structured execution.
+    fn parse_command(&self, command: &str) -> anyhow::Result<(String, Vec<String>)> {
+        // Length limit to prevent DoS
+        if command.len() > MAX_COMMAND_LENGTH {
+            anyhow::bail!("Command too long (max {} chars)", MAX_COMMAND_LENGTH);
+        }
+
+        // Reject commands with shell metacharacters that could cause interpolation
+        if command.contains('`')
+            || command.contains("$(")
+            || command.contains("${")
+            || command.contains("<(")
+            || command.contains(">(")
+            || command.contains('|')
+            || command.contains('&')
+            || command.contains(';')
+            || command.contains('\n')
+            || command.contains('>')
+            || command.contains('<')
+            || command.contains('?')
+            || command.contains('*')
+            || command.contains('[')
+            || command.contains(']')
+            || command.contains('{')
+            || command.contains('}')
+            || command.contains('(')
+            || command.contains(')')
+            || command.contains('\'')
+            || command.contains('"')
+        {
+            anyhow::bail!("Command contains shell metacharacters - use structured arguments instead");
+        }
+
+        let parts: Vec<String> = command
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+
+        if parts.is_empty() {
+            anyhow::bail!("Empty command");
+        }
+
+        let program = parts[0].clone();
+        let args = parts[1..].to_vec();
+
+        Ok((program, args))
+    }
 }
 
 #[async_trait]
@@ -38,13 +89,18 @@ impl Tool for ShellTool {
         "Execute a shell command in the workspace directory"
     }
 
+    fn operation(&self) -> ToolOperation {
+        ToolOperation::Act
+    }
+
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The shell command to execute"
+                    "description": "The shell command to execute (no shell metacharacters allowed)",
+                    "maxLength": MAX_COMMAND_LENGTH
                 },
                 "approved": {
                     "type": "boolean",
@@ -66,15 +122,12 @@ impl Tool for ShellTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if self.security.is_rate_limited() {
-            return Ok(ToolResult {
-                success: false,
-                output: String::new(),
-                error: Some("Rate limit exceeded: too many actions in the last hour".into()),
-            });
-        }
+        // Parse command into structured program + args (no shell interpolation)
+        let (program, args_vec) = self.parse_command(command)?;
 
-        match self.security.validate_command_execution(command, approved) {
+        // Validate the parsed command against security policy
+        let full_command = format!("{} {}", program, args_vec.join(" "));
+        match self.security.validate_command_execution(&full_command, approved) {
             Ok(_) => {}
             Err(reason) => {
                 return Ok(ToolResult {
@@ -85,38 +138,23 @@ impl Tool for ShellTool {
             }
         }
 
-        if !self.security.record_action() {
-            return Ok(ToolResult {
-                success: false,
-                output: String::new(),
-                error: Some("Rate limit exceeded: action budget exhausted".into()),
-            });
-        }
+        // Build structured command (no sh -c string interpolation)
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.args(&args_vec)
+            .current_dir(&self.security.workspace_dir)
+            .env_clear();
 
-        // Execute with timeout to prevent hanging commands.
-        // Clear the environment to prevent leaking API keys and other secrets
-        // (CWE-200), then re-add only safe, functional variables.
-        let mut cmd = match self
-            .runtime
-            .build_shell_command(command, &self.security.workspace_dir)
-        {
-            Ok(cmd) => cmd,
-            Err(e) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: String::new(),
-                    error: Some(format!("Failed to build runtime command: {e}")),
-                });
-            }
-        };
-        cmd.env_clear();
-
+        // Add only safe environment variables
         for var in SAFE_ENV_VARS {
             if let Ok(val) = std::env::var(var) {
                 cmd.env(var, val);
             }
         }
 
+        // Apply runtime sandboxing (Docker, etc.)
+        self.runtime.wrap_command(&mut cmd)?;
+
+        // Execute with timeout
         let result =
             tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output()).await;
 

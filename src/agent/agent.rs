@@ -357,26 +357,48 @@ impl Agent {
         let start = Instant::now();
 
         let result = if let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) {
-            match tool.execute(call.arguments.clone()).await {
-                Ok(r) => {
-                    self.observer.record_event(&ObserverEvent::ToolCall {
-                        tool: call.name.clone(),
-                        duration: start.elapsed(),
-                        success: r.success,
-                    });
-                    if r.success {
-                        r.output
-                    } else {
-                        format!("Error: {}", r.error.unwrap_or(r.output))
+            // Enforce security policy for tool operation
+            match self.security.enforce_tool_operation(tool.operation(), &call.name) {
+                Ok(()) => {
+                    // Security check passed, execute the tool
+                    match tool.execute(call.arguments.clone()).await {
+                        Ok(r) => {
+                            self.observer.record_event(&ObserverEvent::ToolCall {
+                                tool: call.name.clone(),
+                                duration: start.elapsed(),
+                                success: r.success,
+                            });
+                            if r.success {
+                                r.output
+                            } else {
+                                format!("Error: {}", r.error.unwrap_or(r.output))
+                            }
+                        }
+                        Err(e) => {
+                            self.observer.record_event(&ObserverEvent::ToolCall {
+                                tool: call.name.clone(),
+                                duration: start.elapsed(),
+                                success: false,
+                            });
+                            format!("Error executing {}: {e}", call.name)
+                        }
                     }
                 }
-                Err(e) => {
+                Err(reason) => {
+                    // Security policy denied the operation
                     self.observer.record_event(&ObserverEvent::ToolCall {
                         tool: call.name.clone(),
                         duration: start.elapsed(),
                         success: false,
                     });
-                    format!("Error executing {}: {e}", call.name)
+                    // Log the denial for security monitoring
+                    tracing::warn!(
+                        tool = %call.name,
+                        operation = ?tool.operation(),
+                        reason = %reason,
+                        "Tool execution denied by security policy"
+                    );
+                    format!("Security policy denied execution: {reason}")
                 }
             }
         } else {

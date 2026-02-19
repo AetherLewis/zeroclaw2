@@ -576,6 +576,102 @@ impl SecurityPolicy {
         self.tracker.count() >= self.max_actions_per_hour as usize
     }
 
+    /// Validate user input for length limits and malicious content
+    pub fn validate_input(&self, input: &str, max_length: usize) -> Result<(), String> {
+        if input.len() > max_length {
+            return Err(format!("Input too long: {} > {} characters", input.len(), max_length));
+        }
+
+        // Block null bytes that could cause truncation in C APIs
+        if input.contains('\0') {
+            return Err("Input contains null bytes".to_string());
+        }
+
+        // Block control characters that could cause issues
+        if input.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+            return Err("Input contains control characters".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Validate URL for SSRF protection
+    pub fn validate_url(&self, url: &str) -> Result<(), String> {
+        if url.is_empty() {
+            return Err("URL cannot be empty".to_string());
+        }
+
+        if url.len() > 2048 {
+            return Err("URL too long".to_string());
+        }
+
+        // Only allow HTTP/HTTPS
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err("Only HTTP and HTTPS URLs are allowed".to_string());
+        }
+
+        // Parse URL to validate
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
+
+        let host = parsed.host_str().ok_or("URL missing host")?;
+
+        // Block private/localhost IPs
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(ipv4) => {
+                    if ipv4.is_private() || ipv4.is_loopback() || ipv4.is_link_local() {
+                        return Err("Blocked private/local IP address".to_string());
+                    }
+                }
+                std::net::IpAddr::V6(ipv6) => {
+                    if ipv6.is_loopback() {
+                        return Err("Blocked IPv6 loopback address".to_string());
+                    }
+                }
+            }
+        }
+
+        // Block localhost and common private hostnames
+        let host_lower = host.to_lowercase();
+        if host_lower == "localhost"
+            || host_lower.starts_with("localhost.")
+            || host_lower == "127.0.0.1"
+            || host_lower == "::1"
+            || host_lower == "0.0.0.0"
+            || host_lower == "169.254.169.254"  // AWS metadata
+            || host_lower == "metadata.google.internal"  // GCP metadata
+        {
+            return Err("Blocked local/private host".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Sanitize and validate file path for traversal protection
+    pub fn validate_and_sanitize_path(&self, path: &str) -> Result<PathBuf, String> {
+        self.validate_input(path, 1024)?;
+
+        // Block path traversal
+        if path.contains("..") || path.contains("../") || path.contains("..\\") {
+            return Err("Path traversal detected".to_string());
+        }
+
+        // Block absolute paths if workspace_only
+        if self.workspace_only && Path::new(path).is_absolute() {
+            return Err("Absolute paths not allowed in workspace-only mode".to_string());
+        }
+
+        // Block forbidden paths
+        let expanded = Path::new(path);
+        for forbidden in &self.forbidden_paths {
+            if expanded.starts_with(forbidden) {
+                return Err(format!("Path blocked by policy: {}", forbidden));
+            }
+        }
+
+        Ok(expanded.to_path_buf())
+    }
+
     /// Build from config sections
     pub fn from_config(
         autonomy_config: &crate::config::AutonomyConfig,

@@ -17,6 +17,17 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// Tool operation type for security enforcement
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolOperation {
+    /// Read-only operations (safe, no side effects)
+    Read,
+    /// Actions that modify state or have side effects
+    #[default]
+    Act,
+}
+
 /// Core tool trait — implement for any capability
 #[async_trait]
 pub trait Tool: Send + Sync {
@@ -28,6 +39,11 @@ pub trait Tool: Send + Sync {
 
     /// JSON schema for parameters
     fn parameters_schema(&self) -> serde_json::Value;
+
+    /// Tool operation type for security enforcement
+    fn operation(&self) -> ToolOperation {
+        ToolOperation::Act
+    }
 
     /// Execute the tool with given arguments
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult>;

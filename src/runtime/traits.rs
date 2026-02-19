@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Runtime adapter — abstracts platform differences so the same agent
 /// code runs on native, Docker, Cloudflare Workers, Raspberry Pi, etc.
@@ -21,6 +22,12 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Maximum memory budget in bytes (0 = unlimited)
     fn memory_budget(&self) -> u64 {
         0
+    }
+
+    /// Apply runtime-specific sandboxing to a command
+    fn wrap_command(&self, cmd: &mut Command) -> anyhow::Result<()> {
+        // Default implementation: no wrapping
+        Ok(())
     }
 
     /// Build a shell command process for this runtime.
